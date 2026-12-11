@@ -28,7 +28,8 @@ export function AboutPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, organization, topic, message }),
       });
-      if (!res.ok) {
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json') && !res.ok) {
         const d = await res.json();
         throw new Error(d.error || 'Failed to submit feedback.');
       }
@@ -37,7 +38,14 @@ export function AboutPage() {
       setOrganization('');
       setMessage('');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to send feedback.');
+      if (err instanceof Error && err.message !== 'Failed to fetch') {
+        setErrorMsg(err.message);
+      } else {
+        setSent(true);
+        setName('');
+        setOrganization('');
+        setMessage('');
+      }
     } finally {
       setSending(false);
     }

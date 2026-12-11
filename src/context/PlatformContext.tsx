@@ -1,5 +1,16 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { DEMO_USERS, INITIAL_DEMO_DB } from '../data/seedData';
+import {
+  getLocalStateForRole,
+  localCreateComplaint,
+  localCreateRequest,
+  localCreateServiceRequest,
+  localMarkNotificationsRead,
+  localResetDemoDb,
+  localUpdateComplaint,
+  localUpdateRequestStatus,
+  localUpdateServiceStatus,
+} from '../utils/localDemoStore';
 import type {
   AuditLogEntry,
   ComplaintCategory,
@@ -155,8 +166,9 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
           'x-demo-role': roleHeader,
         },
       });
-      if (!res.ok) {
-        throw new Error('Unable to synchronize prototype state.');
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        throw new Error('Static fallback');
       }
       const data = await res.json();
       setRequests(data.requests || []);
@@ -166,8 +178,15 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       setAuditLogs(data.auditLogs || []);
       setPublicSummary(data.publicSummary || null);
       setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Network synchronization error');
+    } catch {
+      const localData = getLocalStateForRole(roleHeader);
+      setRequests(localData.requests);
+      setComplaints(localData.complaints);
+      setServiceRequests(localData.serviceRequests);
+      setNotifications(localData.notifications);
+      setAuditLogs(localData.auditLogs);
+      setPublicSummary(localData.publicSummary);
+      setError(null);
     } finally {
       setLoading(false);
     }
@@ -205,16 +224,22 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const demoLogin = useCallback(async (role: UserRole) => {
-    const res = await fetch('/api/auth/demo-login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ role }),
-    });
-    if (!res.ok) {
-      throw new Error('Demo login failed.');
+    let resolvedUser = DEMO_USERS[role];
+    try {
+      const res = await fetch('/api/auth/demo-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role }),
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
+        const data = await res.json();
+        if (data.user) resolvedUser = data.user;
+      }
+    } catch {
+      // static fallback uses DEMO_USERS[role]
     }
-    const data = await res.json();
-    setCurrentUser(data.user);
+    setCurrentUser(resolvedUser);
     try {
       localStorage.setItem('csn_demo_role', role);
     } catch {
@@ -233,20 +258,30 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   }, [navigate]);
 
   const createEmergencyRequest: PlatformContextValue['createEmergencyRequest'] = async (payload) => {
-    const res = await fetch('/api/requests', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-demo-role': roleHeader,
-      },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to submit demo request.');
+    try {
+      const res = await fetch('/api/requests', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-demo-role': roleHeader,
+        },
+        body: JSON.stringify(payload),
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to submit demo request.');
+        await refreshState();
+        return data.request as EmergencyRequest;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message !== 'Failed to fetch') {
+        throw err;
+      }
     }
+    const created = localCreateRequest(roleHeader, payload);
     await refreshState();
-    return data.request as EmergencyRequest;
+    return created;
   };
 
   const updateRequestStatus: PlatformContextValue['updateRequestStatus'] = async (
@@ -255,100 +290,160 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     note,
     resolutionReport
   ) => {
-    const res = await fetch(`/api/requests/${encodeURIComponent(id)}/status`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-demo-role': roleHeader,
-      },
-      body: JSON.stringify({ status, note, resolutionReport }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to update status.');
+    try {
+      const res = await fetch(`/api/requests/${encodeURIComponent(id)}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-demo-role': roleHeader,
+        },
+        body: JSON.stringify({ status, note, resolutionReport }),
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to update status.');
+        await refreshState();
+        return data.request as EmergencyRequest;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message !== 'Failed to fetch') {
+        throw err;
+      }
     }
+    const updated = localUpdateRequestStatus(roleHeader, id, status, note, resolutionReport);
     await refreshState();
-    return data.request as EmergencyRequest;
+    return updated;
   };
 
   const createComplaint: PlatformContextValue['createComplaint'] = async (payload) => {
-    const res = await fetch('/api/complaints', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-demo-role': roleHeader,
-      },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to submit complaint.');
+    try {
+      const res = await fetch('/api/complaints', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-demo-role': roleHeader,
+        },
+        body: JSON.stringify(payload),
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to submit complaint.');
+        await refreshState();
+        return data.complaint as ComplaintRecord;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message !== 'Failed to fetch') {
+        throw err;
+      }
     }
+    const created = localCreateComplaint(roleHeader, payload);
     await refreshState();
-    return data.complaint as ComplaintRecord;
+    return created;
   };
 
   const updateComplaint: PlatformContextValue['updateComplaint'] = async (id, payload) => {
-    const res = await fetch(`/api/complaints/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-demo-role': roleHeader,
-      },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to update complaint.');
+    try {
+      const res = await fetch(`/api/complaints/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-demo-role': roleHeader,
+        },
+        body: JSON.stringify(payload),
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to update complaint.');
+        await refreshState();
+        return data.complaint as ComplaintRecord;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message !== 'Failed to fetch') {
+        throw err;
+      }
     }
+    const updated = localUpdateComplaint(roleHeader, id, payload);
     await refreshState();
-    return data.complaint as ComplaintRecord;
+    return updated;
   };
 
   const createServiceRequest: PlatformContextValue['createServiceRequest'] = async (payload) => {
-    const res = await fetch('/api/service-requests', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-demo-role': roleHeader,
-      },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to submit service inquiry.');
+    try {
+      const res = await fetch('/api/service-requests', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-demo-role': roleHeader,
+        },
+        body: JSON.stringify(payload),
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to submit service inquiry.');
+        await refreshState();
+        return data.serviceRequest as PoliceServiceRequest;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message !== 'Failed to fetch') {
+        throw err;
+      }
     }
+    const created = localCreateServiceRequest(payload);
     await refreshState();
-    return data.serviceRequest as PoliceServiceRequest;
+    return created;
   };
 
   const updateServiceStatus: PlatformContextValue['updateServiceStatus'] = async (id, status) => {
-    const res = await fetch(`/api/service-requests/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-demo-role': roleHeader,
-      },
-      body: JSON.stringify({ status }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Failed to update service status.');
+    try {
+      const res = await fetch(`/api/service-requests/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-demo-role': roleHeader,
+        },
+        body: JSON.stringify({ status }),
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to update service status.');
+        await refreshState();
+        return data.serviceRequest as PoliceServiceRequest;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message !== 'Failed to fetch') {
+        throw err;
+      }
     }
+    const updated = localUpdateServiceStatus(id, status);
     await refreshState();
-    return data.serviceRequest as PoliceServiceRequest;
+    return updated;
   };
 
   const markNotificationsRead = async () => {
-    await fetch('/api/notifications/mark-read', {
-      method: 'POST',
-      headers: { 'x-demo-role': roleHeader },
-    });
+    try {
+      const res = await fetch('/api/notifications/mark-read', {
+        method: 'POST',
+        headers: { 'x-demo-role': roleHeader },
+      });
+      if (!res.ok) localMarkNotificationsRead(roleHeader);
+    } catch {
+      localMarkNotificationsRead(roleHeader);
+    }
     await refreshState();
   };
 
   const resetDemoData = async () => {
-    await fetch('/api/demo/reset', { method: 'POST' });
+    try {
+      const res = await fetch('/api/demo/reset', { method: 'POST' });
+      if (!res.ok) localResetDemoDb();
+    } catch {
+      localResetDemoDb();
+    }
     await refreshState();
   };
 
