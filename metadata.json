@@ -1,0 +1,6 @@
+{
+  "name": "CIVICSHIELD NEPAL",
+  "description": "Independent civic technology prototype by SPPyntex demonstrating emergency response tracking, police-service accessibility, and public safety transparency in Nepal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
